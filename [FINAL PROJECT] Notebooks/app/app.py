@@ -10,8 +10,6 @@ from pathlib import Path
 
 import base64
 import io
-import re
-from urllib.parse import quote
 
 import joblib
 from PIL import Image, ImageDraw, ImageFont
@@ -42,6 +40,10 @@ div[data-testid="stFormSubmitButton"] button {
     background-color: #047857; color: white; border: none; font-weight: 600; padding: 0.4em 2.5em;
 }
 div[data-testid="stFormSubmitButton"] button:hover { background-color: #065f46; color: white; }
+div[data-testid="stButton"] button {
+    background-color: #047857; color: white; border: none; font-weight: 600; padding: 0.4em 2.5em;
+}
+div[data-testid="stButton"] button:hover { background-color: #065f46; color: white; }
 .receipt {
     background: #fffdf7; color: #222; font-family: "Courier New", monospace;
     padding: 18px 22px; border-radius: 6px; box-shadow: 0 2px 10px rgba(0,0,0,0.18);
@@ -155,30 +157,38 @@ def compare_label(z):
 # ---------- Today's receipt, in the centre, sent with the green button ----------
 st.title("🛒 Repeat purchase assistant")
 
+# Each new customer gets a fresh form (new widget keys), so every field goes back to its default
+form_round = st.session_state.setdefault("form_round", 0)
 with st.form("receipt_form"):
     st.write("**Today's purchase**")
     col1, col2 = st.columns(2)
-    customer_text = col1.text_input("Customer ID", "")
-    purchase_date = col2.date_input("Date", pd.Timestamp.today())
+    customer_text = col1.text_input("Customer ID", "", key=f"customer_text_{form_round}")
+    purchase_date = col2.date_input("Date", pd.Timestamp.today(), key=f"purchase_date_{form_round}")
     col1, col2, col3 = st.columns(3)
-    total = col1.number_input("Total paid (EUR)", min_value=0.0, value=500.0, step=10.0)
-    line_discount = col2.number_input("Line discounts (EUR)", min_value=0.0, value=0.0, step=5.0)
-    n_items = col3.number_input("Lines on the receipt", min_value=1, value=10, step=1)
+    total = col1.number_input("Total paid (EUR)", min_value=0.0, value=500.0, step=10.0, key=f"total_{form_round}")
+    line_discount = col2.number_input("Line discounts (EUR)", min_value=0.0, value=0.0, step=5.0, key=f"line_discount_{form_round}")
+    n_items = col3.number_input("Lines on the receipt", min_value=1, value=10, step=1, key=f"n_items_{form_round}")
     # Only the store's coupon values exist (13% for inactive customers, 15/20/25% for undecided ones)
-    coupon_choice = st.radio("Coupon presented?", ["No", "Yes, 13%", "Yes, 15%", "Yes, 20%", "Yes, 25%"], horizontal=True)
+    coupon_choice = st.radio("Coupon presented?", ["No", "Yes, 13%", "Yes, 15%", "Yes, 20%", "Yes, 25%"], horizontal=True, key=f"coupon_choice_{form_round}")
     coupon_presented = 0 if coupon_choice == "No" else int(coupon_choice.replace("Yes, ", "").replace("%", ""))
     sent = st.form_submit_button("Submit data")
 
 if sent:
     # The coupon guarantees a minimum discount: the larger of the coupon and the line discount is applied
     gross = total + line_discount                     # value before any discount
-    coupon_value = gross * coupon_presented / 100
+    # The coupon is only valid on purchases of at least the customer's usual (median) purchase
+    earlier = history[(history["customer_id"].astype(str) == customer_text.strip())
+                      & (history["purchase_date"] < pd.Timestamp(purchase_date))]
+    coupon_minimum = earlier["total"].median() if len(earlier) > 0 else 0.0
+    coupon_valid = total >= coupon_minimum
+    coupon_value = gross * coupon_presented / 100 if coupon_valid else 0.0
     coupon_used = coupon_value > line_discount
     if coupon_used:
         line_discount, total = coupon_value, gross - coupon_value
     st.session_state["receipt"] = {"customer": customer_text.strip(), "date": pd.Timestamp(purchase_date),
                                    "total": total, "discount": line_discount, "items": n_items,
-                                   "coupon presented": coupon_presented, "coupon used": coupon_used}
+                                   "coupon presented": coupon_presented, "coupon used": coupon_used,
+                                   "coupon minimum": coupon_minimum, "coupon valid": coupon_valid}
 
 if "receipt" not in st.session_state or st.session_state["receipt"]["customer"] == "":
     st.stop()
@@ -282,7 +292,7 @@ if new_customer:
 if flag:
     alerts.append("An inactive customer (no purchase in the last year) is coming back.")
 if len(past) > 0:
-    usual_value = past["total"].mean()
+    usual_value = past["total"].median()   # same "usual purchase" as the coupon minimum
     ratio = receipt["total"] / usual_value
     if ratio >= 3:
         alerts.append(f"Today's amount is {ratio:.1f} times this customer's usual purchase.")
@@ -306,7 +316,12 @@ left, right = st.columns(2)
 # Which discount was applied, when the customer presented a coupon
 coupon_line, status = "", ""
 if receipt.get("coupon presented", 0) > 0:
-    status = "applied" if receipt["coupon used"] else "kept for later"   # the larger discount is the one used
+    if not receipt["coupon valid"]:
+        status = f"kept, min. {receipt['coupon minimum']:.0f} EUR"   # purchase below the coupon's minimum
+    elif receipt["coupon used"]:
+        status = "applied"
+    else:
+        status = "kept for later"   # today's line discount is larger
     coupon_line = f'<div class="line"><span>Coupon {receipt["coupon presented"]}%</span><span>{status}</span></div>'
 
 # The receipt and the ticket keep the same height; the coupon line adds one row to both
@@ -357,7 +372,7 @@ with right:
   <div>At least</div>
   <div class="big">{coupon:.0%} OFF</div>
   <div>on your next purchase</div>
-  <br>
+  <div>from {usual_purchase:.0f} EUR</div>
   <div>Valid until {valid_until}</div>
 </div>
 """, unsafe_allow_html=True)
@@ -418,7 +433,7 @@ if segment == "First purchase":
     coupon_png = ticket_image(["EVERYTHING & THEN SOME", "", ("BIG", "Welcome!"), "We're glad to have you with us.", "",
                                "See you soon!"], green=True, min_height=receipt_height)
 elif coupon > 0:
-    coupon_png = ticket_image(["EVERYTHING & THEN SOME", "", "At least", ("BIG", f"{coupon:.0%} OFF"), "on your next purchase", "",
+    coupon_png = ticket_image(["EVERYTHING & THEN SOME", "", "At least", ("BIG", f"{coupon:.0%} OFF"), "on your next purchase", f"from {usual_purchase:.0f} EUR", "",
                                f"Valid until {valid_until}"], green=True, min_height=receipt_height)
 else:
     coupon_png = ticket_image(["EVERYTHING & THEN SOME", "", ("BIG", "Have a great day!"), "It's always a pleasure to see you."],
@@ -426,7 +441,7 @@ else:
 
 # ---------- Email to the managers, written automatically ----------
 if len(past) > 0:
-    usual_value = past["total"].mean()
+    usual_value = past["total"].median()   # same "usual purchase" as the coupon minimum
     ratio = receipt["total"] / usual_value
     if ratio >= 1.2:
         compared = f"which is more than the customer's usual purchase of {usual_value:.2f} EUR"
@@ -448,29 +463,29 @@ else:
     history_sentence = ""
 
 if probability >= 0.80:
-    chance = "so a return is <b>very likely</b>"
+    chance = "so a return <b>within the next 90 days</b> is <b>very likely</b>"
 elif probability >= ZONE_HIGH:
-    chance = "so a return is <b>likely</b>"
+    chance = "so a return <b>within the next 90 days</b> is <b>likely</b>"
 elif probability >= ZONE_LOW:
-    chance = "so a return is <b>uncertain</b>"
+    chance = "so a return <b>within the next 90 days</b> is <b>uncertain</b>"
 elif probability >= 0.20:
-    chance = "so a return is <b>unlikely</b>"
+    chance = "so a return <b>within the next 90 days</b> is <b>unlikely</b>"
 else:
-    chance = "so a return is <b>very unlikely</b>"
+    chance = "so a return <b>within the next 90 days</b> is <b>very unlikely</b>"
 if has_coupon:
-    coupon_sentence = "No new coupon was given, as the customer already has one (only one coupon at a time)."
+    coupon_sentence = "Because the customer presented a coupon today, no new coupon was given (only one coupon at a time)."
 elif small_purchase and (flag or ZONE_LOW <= probability < ZONE_HIGH):
-    coupon_sentence = (f"No coupon was given, as today's purchase is below the customer's usual purchase "
-                       f"({usual_purchase:.2f} EUR, the median of the earlier purchases).")
+    coupon_sentence = (f"Because today's purchase is below the customer's usual purchase "
+                       f"({usual_purchase:.2f} EUR, the median of the earlier purchases), no coupon was given.")
 elif flag:
-    coupon_sentence = (f"As the customer is coming back after more than a year away, the customer received a {coupon:.0%} coupon "
-                       f"for the next purchase (the store's usual discount), valid until {valid_until}; it guarantees at least this discount, and is kept if a larger discount is given.")
+    coupon_sentence = (f"Because the customer is coming back after more than a year away, a {coupon:.0%} coupon "
+                       f"was given for the next purchase of at least {usual_purchase:.0f} EUR (the store's usual discount), valid until {valid_until}; "
+                       f"it guarantees at least this discount, and is kept if a larger discount is given.")
 elif coupon > 0:
-    coupon_sentence = f"Consequently, the customer received a {coupon:.0%} coupon for the next purchase, valid until {valid_until}; it guarantees at least this discount, and is kept if a larger discount is given."
-elif probability >= ZONE_HIGH:
-    coupon_sentence = "Consequently, no coupon was given, as the customer is likely to come back anyway."
+    coupon_sentence = (f"Because of that, a {coupon:.0%} coupon was given for the next purchase of at least {usual_purchase:.0f} EUR, "
+                       f"valid until {valid_until}; it guarantees at least this discount, and is kept if a larger discount is given.")
 else:
-    coupon_sentence = "No coupon was given, as the customer is far from returning and a small discount is unlikely to change this."
+    coupon_sentence = "Because of that, no coupon was given."
 
 hard_to_predict = {
     "First purchase": "with no earlier purchases, new customers are hard to predict",
@@ -494,8 +509,7 @@ if segment == "First purchase":   # no prediction shown: too little history, and
                            "so no coupon was given. We recommend a welcome contact.")
     reliability_sentence = ""
 else:
-    prediction_sentence = (f"The model gives a <b>{shown_probability}</b> chance that the customer buys again within the next "
-                           f"90 days, {chance}. {coupon_sentence}")
+    prediction_sentence = (f"The model gives a <b>{shown_probability}</b> chance of a new purchase, {chance}. {coupon_sentence}")
 
 if segment == "First purchase":
     coupon_file, coupon_name = f"welcome_{customer}.png", "welcome note"
@@ -511,11 +525,10 @@ paragraphs_list = [
     reliability_sentence,
     "Points to note:\n" + "\n".join(f"- {a}" for a in alerts) if alerts else "",
     f"Please find attached the receipt and the {coupon_name} given to the customer.",
-    "Best regards,\nRepeat purchase assistant (Group 28)",
+    "Best regards,",
 ]
 body = "\n\n".join(p.strip() for p in paragraphs_list if p.strip() != "")
 
-plain_body = re.sub("<[^>]+>", "", body)   # the same email without the bold marks, for the email app
 
 
 def attachment(name, png):
@@ -536,13 +549,20 @@ with st.expander("📧 Email to the managers"):
   <div>{attachment(f"receipt_{customer}.png", receipt_png)}{attachment(coupon_file, coupon_png)}</div>
 </div>
 """, unsafe_allow_html=True)
-    st.write("")
-    st.link_button("Open in my email app", f"mailto:?subject={quote(subject)}&body={quote(plain_body)}")
+
+
+# ---------- Next customer: clear the form and start again ----------
+def next_customer():
+    st.session_state.pop("receipt", None)
+    st.session_state["form_round"] += 1
+
+st.write("")
+st.button("Next customer", on_click=next_customer)
 
 st.markdown("""
 <div style="border-top:1px solid #ddd; margin-top:30px; padding-top:14px; font-size:0.8em; opacity:0.6;
             animation: fadein 0.4s 1s both;">
-Coupons (25%, 20% or 15%) go to customers between 40% and 55%, where the outcome is most uncertain, larger the further below 55%; inactive customers who come back get 13%. One coupon at a time, only for purchases at least as large as the customer's usual one, and it guarantees a minimum discount rather than adding to the line discount.
+Coupons (25%, 20% or 15%) go to customers between 40% and 55%, where the outcome is most uncertain, larger the further below 55%; inactive customers who come back get 13%. One coupon at a time; it is given on, and valid for, purchases at least as large as the customer's usual (median) one, and it guarantees a minimum discount rather than adding to the line discount.
 In our data, discounts are associated with more returns mainly because loyal customers receive them; their effect on
 returns is not proven and should be tested by the store before adopting this policy.
 </div>
