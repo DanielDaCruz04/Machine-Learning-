@@ -19,7 +19,7 @@ import streamlit as st
 
 from counter_features import counter_features, customer_segment, region_code
 
-THRESHOLD = 0.50
+THRESHOLD = 0.45   # decision threshold of the final model (Notebook 3)
 # Coupon policy (Notebook 4, section 7.2): a business rule, not an effect measured by the model
 # Three fixed tiers, all above the store's median line discount (13%); the closer to 0.40, the larger the coupon.
 # The coupon guarantees a minimum discount: the customer gets the larger of the coupon and the line discount,
@@ -247,9 +247,7 @@ has_coupon = receipt.get("coupon presented", 0) > 0
 if has_coupon:
     coupon = 0.0   # one coupon at a time: a customer who already has a coupon does not receive a new one
 usual_purchase = past["total"].median()          # median, since a few large orders would inflate the mean
-small_purchase = len(past) > 0 and receipt["total"] < usual_purchase
-if small_purchase:
-    coupon = 0.0   # minimum purchase: today's amount must reach the customer's usual (median) purchase
+# The coupon is always given; it is only valid on a next purchase of at least the usual (median) purchase
 auc = reliability[segment]
 # A model probability is never exactly 100% or 0%, so very high or low values are not rounded to them
 if probability >= 0.995:
@@ -474,9 +472,6 @@ else:
     chance = "so a return <b>within the next 90 days</b> is <b>very unlikely</b>"
 if has_coupon:
     coupon_sentence = "Because the customer presented a coupon today, no new coupon was given (only one coupon at a time)."
-elif small_purchase and (flag or ZONE_LOW <= probability < ZONE_HIGH):
-    coupon_sentence = (f"Because today's purchase is below the customer's usual purchase "
-                       f"({usual_purchase:.2f} EUR, the median of the earlier purchases), no coupon was given.")
 elif flag:
     coupon_sentence = (f"Because the customer is coming back after more than a year away, a {coupon:.0%} coupon "
                        f"was given for the next purchase of at least {usual_purchase:.0f} EUR (the store's usual discount), valid until {valid_until}; "
@@ -494,7 +489,7 @@ hard_to_predict = {
     "4+ in last year": "",
 }
 if reliability_label(auc) == "good":
-    reliability_sentence = "We recommend a retention contact." if probability < THRESHOLD else ""
+    reliability_sentence = "We recommend a retention contact." if probability < ZONE_LOW else ""
 else:
     reliability_sentence = f"However, the prediction is not very accurate here: {hard_to_predict[segment]}."
     if segment == "First purchase":
@@ -562,7 +557,7 @@ st.button("Next customer", on_click=next_customer)
 st.markdown("""
 <div style="border-top:1px solid #ddd; margin-top:30px; padding-top:14px; font-size:0.8em; opacity:0.6;
             animation: fadein 0.4s 1s both;">
-Coupons (25%, 20% or 15%) go to customers between 40% and 55%, where the outcome is most uncertain, larger the further below 55%; inactive customers who come back get 13%. One coupon at a time; it is given on, and valid for, purchases at least as large as the customer's usual (median) one, and it guarantees a minimum discount rather than adding to the line discount.
+Coupons (25%, 20% or 15%) go to customers between 40% and 55%, where the outcome is most uncertain, larger the further below 55%; inactive customers who come back get 13%. One coupon at a time; it is valid only on a next purchase at least as large as the customer's usual (median) one, and it guarantees a minimum discount rather than adding to the line discount.
 In our data, discounts are associated with more returns mainly because loyal customers receive them; their effect on
 returns is not proven and should be tested by the store before adopting this policy.
 </div>
